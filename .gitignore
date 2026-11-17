@@ -1,0 +1,30 @@
+﻿# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Node.js
+node_modules/
+dist/
+build/
+npm-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Logs
+*.log
+
+# Private farmer data and uploads
+uploads/
+private-data/
+farmer-uploads/
+
+# Operating system
+.DS_Store
+Thumbs.db
