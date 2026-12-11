@@ -28,3 +28,28 @@ farmer-uploads/
 # Operating system
 .DS_Store
 Thumbs.db
+# Python environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+langflow-env/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+dist/
+
+# Temporary files
+*.log
+*.tmp
+
+# Archives
+*.zip
+
+# Local extracted farmer data
+ai-services/soil_report_extracted.txt
