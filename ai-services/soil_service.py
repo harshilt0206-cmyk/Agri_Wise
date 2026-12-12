@@ -1,7 +1,14 @@
 
 from pathlib import Path
+import base64
+import json
+import os
 import re
+import tempfile
+import urllib.request
 import pymupdf
+
+from gemini_service import analyze_crop_image, is_gemini_available
 
 
 # ============================================================
@@ -65,6 +72,76 @@ SOIL_PARAMETERS = {
 # 1. READ SOIL REPORT PDF
 # ============================================================
 
+def _ocr_pdf_pages_with_vision(pdf_path):
+    """
+    Fallback OCR for scanned Soil Health Card PDFs with no selectable text layer.
+    Renders up to 3 pages to PNG via PyMuPDF and extracts text via Gemini Vision
+    (or local Ollama qwen2.5vl:3b if Gemini is unavailable).
+    """
+    rendered_paths = []
+    try:
+        with pymupdf.open(pdf_path) as document:
+            for idx, page in enumerate(document):
+                if idx >= 3:
+                    break
+                pix = page.get_pixmap(dpi=150)
+                fd, tmp_png = tempfile.mkstemp(suffix=".png")
+                os.close(fd)
+                pix.save(tmp_png)
+                rendered_paths.append(tmp_png)
+
+        if not rendered_paths:
+            return None, None
+
+        ocr_prompt = (
+            "Transcribe all text, tables, soil parameter values, units, ratings, "
+            "soil classification, and remarks visible in this Soil Health Card image. "
+            "Do not invent any missing numbers."
+        )
+
+        if is_gemini_available():
+            try:
+                text = analyze_crop_image(ocr_prompt, rendered_paths)
+                if text and text.strip():
+                    return text.strip(), "PyMuPDF + Gemini Vision OCR"
+            except Exception:
+                pass
+
+        # Local Ollama vision fallback
+        ollama_url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+        encoded = []
+        for path in rendered_paths:
+            with open(path, "rb") as f:
+                encoded.append(base64.b64encode(f.read()).decode("utf-8"))
+        payload = {
+            "model": "qwen2.5vl:3b",
+            "prompt": ocr_prompt,
+            "images": encoded,
+            "stream": False,
+        }
+        req = urllib.request.Request(
+            f"{ollama_url}/api/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            text = (data.get("response") or "").strip()
+            if text:
+                return text, "PyMuPDF + Ollama Qwen-VL OCR"
+    except Exception:
+        return None, None
+    finally:
+        for p in rendered_paths:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return None, None
+
+
 def read_soil_report(pdf_path):
 
     path = Path(pdf_path)
@@ -100,10 +177,20 @@ def read_soil_report(pdf_path):
     )
 
     if not full_text.strip():
+        ocr_text, ocr_method = _ocr_pdf_pages_with_vision(str(path))
+        if ocr_text:
+            return {
+                "success": True,
+                "total_pages": len(pages),
+                "extracted_text": ocr_text,
+                "pages": pages,
+                "ocr_required": True,
+                "extraction_method": ocr_method,
+            }
 
         return {
             "success": False,
-            "message": "No readable text. OCR is required.",
+            "message": "No readable text found in PDF and OCR could not extract text.",
             "ocr_required": True
         }
 
@@ -112,7 +199,8 @@ def read_soil_report(pdf_path):
         "total_pages": len(pages),
         "extracted_text": full_text,
         "pages": pages,
-        "ocr_required": False
+        "ocr_required": False,
+        "extraction_method": "PyMuPDF",
     }
 
 
@@ -293,9 +381,21 @@ def extract_sample_information(text):
         re.IGNORECASE
     ))
 
+    soil_class_match = re.search(
+        r"(?:Soil Classification|Soil Type|Soil Texture)\s*[:\-\n]\s*([A-Za-z][A-Za-z\s,/&-]{2,50})",
+        text,
+        re.IGNORECASE,
+    )
+    soil_classification = (
+        soil_class_match.group(1).strip().splitlines()[0].strip()
+        if soil_class_match
+        else None
+    )
+
     return {
         "sample_id": sample_match.group(1) if sample_match else None,
-        "is_simulated": simulated
+        "is_simulated": simulated,
+        "soil_classification": soil_classification,
     }
 
 
@@ -314,10 +414,19 @@ def analyze_soil_report(pdf_path):
 
     sample_info = extract_sample_information(text)
 
+    measurements = extract_soil_parameters(text)
+    missing_parameters = [
+        item["parameter"]
+        for item in measurements.values()
+        if item.get("status") != "extracted"
+    ]
+
     return {
         "success": True,
 
         "sample_id": sample_info["sample_id"],
+
+        "soil_classification": sample_info["soil_classification"],
 
         "is_simulated": sample_info["is_simulated"],
 
@@ -329,7 +438,9 @@ def analyze_soil_report(pdf_path):
 
         "total_pages": report["total_pages"],
 
-        "soil_measurements": extract_soil_parameters(text),
+        "soil_measurements": measurements,
+
+        "missing_parameters": missing_parameters,
 
         "laboratory_ratings": extract_laboratory_ratings(text),
 
@@ -337,9 +448,9 @@ def analyze_soil_report(pdf_path):
             extract_laboratory_recommendations(text)
         ),
 
-        "extraction_method": "PyMuPDF",
+        "extraction_method": report.get("extraction_method", "PyMuPDF"),
 
-        "ocr_required": False,
+        "ocr_required": report.get("ocr_required", False),
 
         "message": (
             "Soil report text extracted successfully. "

@@ -23,6 +23,8 @@ from pathlib import Path
 
 from soil_service import analyze_soil_report
 from ollama_service import ask_ollama
+from gemini_service import analyze_crop_image, generate_text, is_gemini_available
+from location_service import analyze_farmer_location
 
 
 # ============================================================
@@ -198,48 +200,58 @@ Return ONLY valid JSON in this structure:
     )
 
     try:
+        model_response = None
+        model_used = None
 
-        with urllib.request.urlopen(
-            request,
-            timeout=240
-        ) as response:
-
-            response_data = json.loads(
-                response.read().decode("utf-8")
-            )
-
-        model_response = response_data.get("response", "")
+        if is_gemini_available():
+            try:
+                model_response = analyze_crop_image(
+                    vision_prompt,
+                    [str(p) for p in image_paths],
+                )
+                model_used = "gemini-3.5-flash-lite"
+            except Exception:
+                model_response = None
 
         if not model_response:
-            raise ValueError(
-                "Vision model returned an empty response."
-            )
+            with urllib.request.urlopen(request, timeout=240) as response:
+                response_data = json.loads(response.read().decode("utf-8"))
+            model_response = response_data.get("response", "")
+            model_used = VISION_MODEL
+
+        if not model_response:
+            raise ValueError("Vision model returned an empty response.")
 
         visual_analysis = parse_ai_json(model_response)
 
         return {
             "success": True,
             "status": "analysed",
-            "model": VISION_MODEL,
+            "model": model_used,
             "number_of_images": len(image_paths),
-            "image_names": [
-                path.name for path in image_paths
-            ],
-            "observations": visual_analysis
+            "image_names": [path.name for path in image_paths],
+            "observations": visual_analysis,
         }
 
     except urllib.error.URLError as error:
-
-        raise RuntimeError(
-            "Could not connect to Ollama Vision. "
-            f"Check whether Ollama is running. Details: {error}"
-        )
+        return {
+            "success": False,
+            "status": "analysis_unavailable",
+            "number_of_images": len(image_paths),
+            "image_names": [path.name for path in image_paths],
+            "message": f"Land photo analysis unavailable (Gemini & Ollama Vision unreachable: {error}).",
+            "observations": [],
+        }
 
     except Exception as error:
-
-        raise RuntimeError(
-            f"Land photograph analysis failed: {error}"
-        )
+        return {
+            "success": False,
+            "status": "analysis_unavailable",
+            "number_of_images": len(image_paths),
+            "image_names": [path.name for path in image_paths],
+            "message": f"Land photograph analysis could not be completed: {error}",
+            "observations": [],
+        }
 
 
 # ============================================================
@@ -258,64 +270,81 @@ def prepare_land_soil_data(
             "message": "Farmer details must be provided as a dictionary."
         }
 
-    # Soil report is compulsory.
-    if not soil_report_path:
-        return {
-            "success": False,
-            "message": "Soil report PDF is compulsory for Agent 1."
+    # Location context from Karnataka zone mapping
+    district = farmer_details.get("district")
+    taluk = farmer_details.get("taluk")
+    location_context = (
+        analyze_farmer_location(district, taluk)
+        if district and taluk
+        else {"success": False, "message": "District and taluk not both provided."}
+    )
+
+    # Soil Health Card PDF is optional
+    if soil_report_path:
+        soil_path = Path(soil_report_path)
+        if not soil_path.is_file():
+            return {
+                "success": False,
+                "message": f"Soil report not found: {soil_path}"
+            }
+
+        report = analyze_soil_report(str(soil_path))
+        if not report.get("success"):
+            return {
+                "success": False,
+                "message": report.get("message", "Soil report processing failed."),
+                "details": report
+            }
+
+        soil_analysis = {
+            "provided": True,
+            "sample_id": report.get("sample_id"),
+            "soil_classification": report.get("soil_classification"),
+            "is_simulated": report.get("is_simulated"),
+            "data_status": report.get("data_status"),
+            "extraction_method": report.get("extraction_method"),
+            "missing_parameters": report.get("missing_parameters", []),
+            "soil_measurements": report.get("soil_measurements", {}),
+            "laboratory_ratings": report.get("laboratory_ratings", {}),
+            "laboratory_recommendations": report.get("laboratory_recommendations", {}),
+        }
+    else:
+        soil_analysis = {
+            "provided": False,
+            "sample_id": None,
+            "soil_classification": farmer_details.get("soil_type"),
+            "is_simulated": False,
+            "data_status": "not_provided",
+            "extraction_method": None,
+            "missing_parameters": [
+                "Soil Reaction (pH)",
+                "Electrical Conductivity (EC)",
+                "Organic Carbon (OC)",
+                "Available Nitrogen (N)",
+                "Available Phosphorus (P2O5)",
+                "Available Potassium (K2O)",
+            ],
+            "soil_measurements": {},
+            "laboratory_ratings": {},
+            "laboratory_recommendations": {},
         }
 
-    soil_path = Path(soil_report_path)
-
-    if not soil_path.is_file():
-        return {
-            "success": False,
-            "message": f"Soil report not found: {soil_path}"
-        }
-
-    # Process soil PDF.
-    report = analyze_soil_report(str(soil_path))
-
-    if not report.get("success"):
-        return {
-            "success": False,
-            "message": "Soil report processing failed.",
-            "details": report
-        }
-
-    soil_analysis = {
-        "sample_id": report.get("sample_id"),
-        "is_simulated": report.get("is_simulated"),
-        "data_status": report.get("data_status"),
-        "soil_measurements": report.get(
-            "soil_measurements", {}
-        ),
-        "laboratory_ratings": report.get(
-            "laboratory_ratings", {}
-        ),
-        "laboratory_recommendations": report.get(
-            "laboratory_recommendations", {}
-        )
-    }
-
-    # Analyse optional land photographs.
+    # Analyse optional land photographs (non-fatal if vision service is unavailable)
     try:
-
-        visual_analysis = analyze_land_photos(
-            land_image_paths
-        )
-
+        visual_analysis = analyze_land_photos(land_image_paths)
     except Exception as error:
-
-        return {
+        visual_analysis = {
             "success": False,
+            "status": "analysis_unavailable",
             "message": str(error),
-            "stage": "land_photo_analysis"
+            "number_of_images": 0,
+            "observations": [],
         }
 
     return {
         "success": True,
         "farmer_details": farmer_details,
+        "location_context": location_context,
         "soil_analysis": soil_analysis,
         "visual_analysis": visual_analysis
     }
@@ -476,6 +505,7 @@ def build_crop_planner_input(data):
 
     farmer = data["farmer_details"]
     soil = data["soil_analysis"]
+    loc = data.get("location_context") or {}
 
     measurements = soil.get(
         "soil_measurements", {}
@@ -531,10 +561,26 @@ def build_crop_planner_input(data):
                 f"Soil condition: {rating}"
             )
 
+    if not soil.get("provided"):
+        limitations.append("No Soil Health Card PDF uploaded; laboratory pH and NPK are unknown.")
+
+    resolved_soil_type = (
+        farmer.get("soil_type")
+        or soil.get("soil_classification")
+        or (", ".join(loc.get("soil_types", [])[:2]) if loc.get("success") else None)
+    )
+
+    zone_rainfall_range = loc.get("annual_rainfall_mm") if loc.get("success") else None
+    zone_rainfall_mid = (
+        round((zone_rainfall_range[0] + zone_rainfall_range[1]) / 2, 1)
+        if isinstance(zone_rainfall_range, list) and len(zone_rainfall_range) == 2
+        else None
+    )
+
     # Include the farmer's actual inputs.
     crop_planner_input = {
 
-        "soil_type": farmer.get("soil_type"),
+        "soil_type": resolved_soil_type,
 
         "soil_ph": get_measurement("ph"),
 
@@ -558,9 +604,19 @@ def build_crop_planner_input(data):
 
         "village": farmer.get("village"),
 
+        "agro_climatic_zone": (
+            loc.get("zone_name") if loc.get("success") else farmer.get("agro_climatic_zone")
+        ),
+
+        "rainfall_mm": farmer.get("rainfall_mm") or zone_rainfall_mid,
+
         "land_area_acres": farmer.get(
             "land_area_acres"
         ),
+
+        "land_shape": farmer.get("land_shape"),
+
+        "land_dimensions": farmer.get("land_dimensions"),
 
         "budget": farmer.get("budget"),
 
@@ -591,6 +647,100 @@ def build_crop_planner_input(data):
     return crop_planner_input
 
 
+def _build_deterministic_soil_analysis(data, trusted_crop_input):
+    """Fallback farmer-friendly soil & land interpretation grounded strictly in extracted values."""
+    soil = data["soil_analysis"]
+    visual = data["visual_analysis"]
+    loc = data.get("location_context") or {}
+    ratings = soil.get("laboratory_ratings", {})
+    measurements = soil.get("soil_measurements", {})
+
+    strengths = []
+    limitations = list(trusted_crop_input.get("limitations", []))
+    missing = list(soil.get("missing_parameters", []))
+
+    if soil.get("provided"):
+        ph_val = trusted_crop_input.get("soil_ph")
+        ph_rating = ratings.get("ph")
+        if ph_val is not None:
+            ph_desc = f"pH {ph_val}" + (f" ({ph_rating})" if ph_rating else "")
+            if ph_rating and "normal" in ph_rating.lower():
+                strengths.append(f"Soil reaction is in the normal range ({ph_desc}).")
+            else:
+                strengths_or_lim = f"Soil reaction is {ph_desc}; confirm crop tolerance and amendment needs with your local agriculture officer."
+                if strengths_or_lim not in limitations:
+                    limitations.append(strengths_or_lim)
+
+        for key, label in [
+            ("organic_carbon", "Organic Carbon"),
+            ("nitrogen", "Nitrogen (N)"),
+            ("phosphorus", "Phosphorus (P2O5)"),
+            ("potassium", "Potassium (K2O)"),
+        ]:
+            r = ratings.get(key)
+            val = measurements.get(key, {}).get("value")
+            unit = measurements.get(key, {}).get("unit", "")
+            if r and r.lower() in ("medium", "high", "sufficient", "normal"):
+                strengths.append(f"{label} is {r} ({val} {unit}).")
+
+        if soil.get("is_simulated"):
+            summary = (
+                "Note: This Soil Health Card is marked as simulated test data. "
+                f"Extracted pH is {ph_val if ph_val is not None else 'not found'}. "
+                "Review deficiencies and verify with a real field soil test before applying amendments."
+            )
+        else:
+            summary = (
+                f"Your soil report was extracted ({soil.get('extraction_method')}). "
+                + (f"Soil pH is {ph_val} ({ph_rating or 'rating not listed'}). " if ph_val is not None else "Soil pH could not be read from the report. ")
+                + "Verify extracted values against the original Soil Health Card and consult your local agricultural officer before applying amendments."
+            )
+    else:
+        summary = (
+            "No Soil Health Card PDF was uploaded, so laboratory pH, organic carbon, and NPK values are unknown. "
+            "Recommendations below rely on your district/taluk agro-climatic profile, water availability, and budget. "
+            "We recommend getting a Soil Health Card test through your nearest Raitha Samparka Kendra (RSK)."
+        )
+
+    if visual.get("status") == "analysed":
+        obs_summary = visual.get("observations", {}).get("overall_visual_summary") or "Land photographs were visually inspected for surface features only."
+        land_visual_summary = f"{obs_summary} (Note: photographs cannot establish laboratory soil chemistry or pH.)"
+    else:
+        land_visual_summary = "No land photograph analysis was performed."
+
+    loc_summary = (
+        f"{loc.get('district')}, {loc.get('taluk')} maps to {loc.get('zone_name')} "
+        f"(historical annual rainfall {loc.get('annual_rainfall_mm')} mm)."
+        if loc.get("success")
+        else f"Location: {trusted_crop_input.get('district') or 'Not specified'}."
+    )
+
+    recs = [
+        "Verify any soil amendment or fertilizer dose with your local agricultural officer or KVK.",
+    ]
+    if not soil.get("provided"):
+        recs.append("Submit a soil sample at your nearest Raitha Samparka Kendra for a Soil Health Card.")
+
+    return {
+        "soil_summary": summary,
+        "soil_strengths": strengths,
+        "soil_limitations": limitations,
+        "water_and_irrigation_analysis": (
+            f"Reported irrigation source: {trusted_crop_input.get('irrigation_source') or 'Not specified'}; "
+            f"water availability: {trusted_crop_input.get('water_availability') or 'Not specified'}."
+        ),
+        "location_analysis": loc_summary,
+        "land_visual_summary": land_visual_summary,
+        "missing_information": missing,
+        "recommendations": recs,
+        "data_reliability": (
+            "Simulated test report" if soil.get("is_simulated")
+            else ("Extracted from uploaded PDF (verify values)" if soil.get("provided") else "No soil report provided")
+        ),
+        "crop_planner_input": trusted_crop_input,
+    }
+
+
 # ============================================================
 # 7. RUN AGENT 1
 # ============================================================
@@ -601,9 +751,6 @@ def run_land_soil_agent(
     land_image_paths=None
 ):
 
-    print("\n[AGENT 1] Starting Land & Soil Intelligence...")
-
-    # Prepare farmer, PDF and photograph data.
     data = prepare_land_soil_data(
         farmer_details=farmer_details,
         soil_report_path=soil_report_path,
@@ -613,80 +760,51 @@ def run_land_soil_agent(
     if not data["success"]:
         return data
 
-    print("[AGENT 1] Soil report processed.")
+    trusted_crop_input = build_crop_planner_input(data)
 
-    visual = data["visual_analysis"]
-
-    if visual["status"] == "analysed":
-        print(
-            f"[AGENT 1] Analysed {visual['number_of_images']} "
-            "land photograph(s)."
-        )
-    else:
-        print("[AGENT 1] No land photographs provided.")
-
-    # Build soil interpretation prompt.
     prompt = build_land_soil_prompt(data)
+    ai_response = None
+    ai_model_used = None
 
-    print("[AGENT 1] Sending farm data to Qwen...")
-    print("[AGENT 1] Waiting for AI interpretation...")
-
-    ai_response = ask_ollama(prompt)
+    if is_gemini_available():
+        try:
+            ai_response = generate_text(prompt, temperature=0.1, max_output_tokens=1400)
+            ai_model_used = "gemini-3.5-flash-lite"
+        except Exception:
+            ai_response = None
 
     if not ai_response:
-        return {
-            "success": False,
-            "message": "AI returned an empty response."
-        }
+        ollama_resp = ask_ollama(prompt)
+        if ollama_resp and not (
+            ollama_resp.startswith("Ollama connection error:")
+            or ollama_resp.startswith("AI service error:")
+        ):
+            ai_response = ollama_resp
+            ai_model_used = "qwen2.5:3b"
 
-    if (
-        ai_response.startswith("Ollama connection error:")
-        or ai_response.startswith("AI service error:")
-    ):
-        return {
-            "success": False,
-            "message": ai_response
-        }
+    analysis = None
+    if ai_response:
+        try:
+            analysis = parse_ai_json(ai_response)
+        except (ValueError, json.JSONDecodeError):
+            analysis = None
 
-    try:
+    if analysis is None:
+        analysis = _build_deterministic_soil_analysis(data, trusted_crop_input)
+        ai_model_used = "deterministic_lab_parser"
 
-        # Parse AI interpretation.
-        analysis = parse_ai_json(ai_response)
+    # Never trust AI to copy original measurements.
+    analysis["crop_planner_input"] = trusted_crop_input
+    analysis["interpretation_source"] = ai_model_used
 
-        # Build trusted crop planner input independently.
-        trusted_crop_input = build_crop_planner_input(data)
-
-        # Never trust AI to copy original measurements.
-        analysis["crop_planner_input"] = trusted_crop_input
-
-        # Return complete Agent 1 result.
-        return {
-
-            "success": True,
-
-            "agent": "Land and Soil Intelligence Agent",
-
-            "input_data": data,
-
-            "analysis": analysis,
-
-            "crop_planner_input": trusted_crop_input
-        }
-
-    except (ValueError, json.JSONDecodeError) as error:
-
-        return {
-            "success": False,
-            "message": f"Could not parse AI JSON: {error}",
-            "raw_response": ai_response
-        }
-
-    except Exception as error:
-
-        return {
-            "success": False,
-            "message": f"Agent 1 processing error: {error}"
-        }
+    return {
+        "success": True,
+        "agent": "Land and Soil Intelligence Agent",
+        "model_used": ai_model_used,
+        "input_data": data,
+        "analysis": analysis,
+        "crop_planner_input": trusted_crop_input,
+    }
 
 
 # ============================================================

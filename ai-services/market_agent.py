@@ -1,759 +1,404 @@
-import os
-import time
-import requests
-import mysql.connector
-
+"""
+AgriWise Agent 4: Karnataka Market & Profit Strategist.
+Sources: data.gov.in AGMARKNET API (primary), verified project CSV cache (fallback),
+and MySQL persistence (when configured). Never synthesizes market prices.
+"""
+import os, time
 from pathlib import Path
-from datetime import datetime, date
+from datetime import date, datetime
+from statistics import median
+import requests
+import pandas as pd
 from dotenv import load_dotenv
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
+from weather_and_schemes import get_relevant_schemes
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
-
-API_KEY = os.getenv("DATA_GOV_API_KEY")
-API_URL = (
-    "https://api.data.gov.in/resource/"
-    "9ef84268-d588-465a-a308-a864a43d0070"
-)
-
+RESOURCE_ID = "9ef84268-d588-465a-a308-a864a43d0070"
+API_URL = f"https://api.data.gov.in/resource/{RESOURCE_ID}"
+API_KEY = os.getenv("DATA_GOV_API_KEY", "").strip()
+CSV_CANDIDATES = [BASE_DIR / "karnataka_cleaned_prices.csv",
+                  BASE_DIR / "karnataka_market_prices.xlsx.csv"]
+DEMO_CSV_PATH = BASE_DIR / "market_demo_prices.csv"
 DB_CONFIG = {
     "host": os.getenv("MYSQL_HOST", "localhost"),
+    "port": int(os.getenv("MYSQL_PORT", "3306")),
     "user": os.getenv("MYSQL_USER", "root"),
-    "password": os.getenv("MYSQL_PASSWORD"),
-    "database": os.getenv("MYSQL_DATABASE", "agriwise_db")
+    "password": os.getenv("MYSQL_PASSWORD", ""),
+    "database": os.getenv("MYSQL_DATABASE", "agriwise_db"),
+    "connection_timeout": 8,
 }
+TIMEOUT = (10, 25)
 
-REQUEST_TIMEOUT = (10, 30)
-
-
-# ============================================================
-# GENERAL HELPERS
-# ============================================================
-
-def clean_text(value):
-    return str(value).strip() if value is not None else ""
-
-
-def convert_date(value):
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if value is None:
-        return None
-
-    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
-        try:
-            return datetime.strptime(str(value).strip(), fmt).date()
-        except ValueError:
-            continue
+def _date(v):
+    if isinstance(v, (date, datetime)): return v.date() if isinstance(v, datetime) else v
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try: return datetime.strptime(str(v).strip(), fmt).date()
+        except (ValueError, TypeError): pass
     return None
 
+def _normalise(row, source):
+    def get(*keys):
+        for k in keys:
+            if row.get(k) not in (None, ""): return row.get(k)
+        return ""
+    dt = _date(get("arrival_date", "Arrival_Date"))
+    try:
+        mn = float(get("min_price", "Min_x0020_Price") or 0)
+        mx = float(get("max_price", "Max_x0020_Price") or 0)
+        md = float(get("modal_price", "Modal_x0020_Price") or 0)
+    except (TypeError, ValueError): return None
+    state = str(get("state", "State")).strip()
+    commodity = str(get("commodity", "Commodity")).strip()
+    if not dt or state.casefold() != "karnataka" or not commodity or md <= 0: return None
+    return {"state": state, "district": str(get("district","District")).strip(),
+        "market": str(get("market","Market")).strip(), "commodity": commodity,
+        "variety": str(get("variety","Variety")).strip(), "grade": str(get("grade","Grade")).strip(),
+        "arrival_date": dt.isoformat(), "min_price": mn, "max_price": mx,
+        "modal_price": md, "source": source}
 
-def get_db_connection():
-    if not DB_CONFIG["password"]:
-        raise ValueError("MYSQL_PASSWORD is missing in ai-services/.env")
-    return mysql.connector.connect(**DB_CONFIG)
-
-
-def get_commodity_aliases(commodity):
-    """
-    Farmer-friendly names mapped to commodity spellings in the
-    imported AGMARKNET/data.gov.in dataset. Unknown names are still
-    searched as entered.
-    """
-    aliases = {
-        "cucumber": ["Cucumbar(Kheera)", "Cucumber", "Kheera"],
-        "cucumbar": ["Cucumbar(Kheera)", "Cucumber", "Kheera"],
-        "kheera": ["Cucumbar(Kheera)", "Cucumber", "Kheera"],
-        "tomato": ["Tomato"],
-        "onion": ["Onion"],
-        "maize": ["Maize"],
-        "ragi": ["Ragi(Finger Millet)", "Ragi"],
-        "finger millet": ["Ragi(Finger Millet)", "Ragi"],
-        "banana": ["Banana", "Banana - Green"],
-        "green banana": ["Banana - Green", "Banana"],
-        "brinjal": ["Brinjal"],
-        "eggplant": ["Brinjal", "Eggplant"],
-        "ladies finger": ["Ladies Finger", "Bhindi", "Okra"],
-        "okra": ["Ladies Finger", "Bhindi", "Okra"],
-        "bhindi": ["Ladies Finger", "Bhindi", "Okra"],
-        "bitter gourd": ["Bitter gourd"],
-        "ridge gourd": ["Ridgeguard(Tori)", "Ridge Gourd"],
-        "ridgeguard": ["Ridgeguard(Tori)", "Ridge Gourd"],
-        "snake gourd": ["Snakeguard", "Snake Gourd"],
-        "bottle gourd": ["Bottle gourd"],
-        "ash gourd": ["Ashgourd"],
-        "cabbage": ["Cabbage"],
-        "cauliflower": ["Cauliflower"],
-        "carrot": ["Carrot"],
-        "potato": ["Potato"],
-        "beans": ["Beans", "Bunch Beans"],
-        "green chilli": ["Green Chilli"],
-        "chilli": ["Green Chilli", "Dry Chillies"],
-        "capsicum": ["Capsicum", "Chilly Capsicum"],
-        "groundnut": ["Groundnut", "Ground Nut Seed"],
-        "peanut": ["Groundnut", "Ground Nut Seed"],
-        "paddy": ["Paddy(Common)", "Paddy"],
-        "rice": ["Rice"],
-        "jowar": ["Jowar(Sorghum)", "Jowar"],
-        "sorghum": ["Jowar(Sorghum)", "Jowar"],
-        "bajra": ["Bajra(Pearl Millet/Cumbu)", "Bajra"],
-        "pearl millet": ["Bajra(Pearl Millet/Cumbu)", "Bajra"],
-        "arecanut": ["Arecanut(Betelnut/Supari)", "Arecanut"],
-        "supari": ["Arecanut(Betelnut/Supari)", "Arecanut"],
-        "musk melon": ["Karbuja(Musk Melon)", "Musk Melon"],
-        "muskmelon": ["Karbuja(Musk Melon)", "Musk Melon"],
-        "watermelon": ["Water Melon", "Watermelon"],
-        "sweet potato": ["Sweet Potato"],
-        "papaya": ["Papaya"],
-        "guava": ["Guava"],
-        "grapes": ["Grapes"],
-        "pomegranate": ["Pomegranate"],
-        "coconut": ["Coconut"],
-        "tender coconut": ["Tender Coconut"],
-        "garlic": ["Garlic"],
-        "ginger": ["Ginger(Green)", "Ginger(Dry)", "Ginger"],
-        "green peas": ["Green Peas", "Peas Wet"],
-        "peas": ["Green Peas", "Peas Wet"],
-        "wheat": ["Wheat"],
-        "cotton": ["Cotton"],
-        "soybean": ["Soyabean", "Soybean"],
-        "soya bean": ["Soyabean", "Soybean"]
-    }
-    requested = clean_text(commodity)
-    if not requested:
-        return []
-    return aliases.get(requested.casefold(), [requested])
-
-
-def prepare_record(row, requested_date):
-    actual_date = convert_date(row.get("arrival_date"))
-    if actual_date:
-        row["arrival_date"] = actual_date.isoformat()
-
-    for field in ("min_price", "max_price", "modal_price"):
-        if row.get(field) is not None:
-            try:
-                row[field] = float(row[field])
-            except (TypeError, ValueError):
-                row[field] = None
-
-    row["status"] = (
-        "exact_date_price"
-        if actual_date == requested_date
-        else "historical_fallback"
-    )
-    return row
-
-
-# ============================================================
-# DATA.GOV.IN API
-# ============================================================
-
-def fetch_karnataka_prices(limit=1000, offset=0):
-    if not API_KEY:
-        print("DATA_GOV_API_KEY missing in .env")
-        return None
-
-    params = {
-        "api-key": API_KEY,
-        "format": "json",
-        "limit": limit,
-        "offset": offset,
-        "filters[state.keyword]": "Karnataka"
-    }
-
-    for attempt in range(1, 3):
+def fetch_karnataka_prices(max_records=5000):
+    """Fetch current AGMARKNET pages. Returns None on API failure, [] on valid empty response."""
+    if not API_KEY: return None
+    all_rows, offset, page_size = [], 0, 100
+    session = requests.Session()
+    while offset < max_records:
+        params = {"api-key": API_KEY, "format": "json", "limit": min(page_size, max_records-offset),
+                  "offset": offset, "filters[state.keyword]": "Karnataka"}
         try:
-            print(f"Connecting to data.gov.in ({attempt}/2)...")
-            response = requests.get(
-                API_URL,
-                params=params,
-                headers={"Accept": "application/json"},
-                timeout=REQUEST_TIMEOUT
-            )
+            response = session.get(API_URL, params=params, headers={"Accept":"application/json"},
+                                   timeout=TIMEOUT)
             response.raise_for_status()
             payload = response.json()
-            records = payload.get("records", [])
-
-            if not isinstance(records, list):
-                print("Unexpected API response: records is not a list.")
-                return None
-
-            print("API records received:", len(records))
-            return records
-
-        except requests.exceptions.RequestException as error:
-            print("API request failed:", error)
-        except ValueError as error:
-            print("Invalid API JSON response:", error)
+            if not isinstance(payload.get("records"), list): return None
+            batch = payload["records"]
+            all_rows.extend([x for x in (_normalise(r, "data.gov.in") for r in batch) if x])
+            total = int(payload.get("total", payload.get("count", len(batch))) or len(batch))
+            if not batch or len(batch) < page_size or offset + len(batch) >= total: break
+            offset += len(batch)
+        except (requests.RequestException, ValueError, TypeError):
             return None
+    return all_rows
 
-        if attempt == 1:
-            time.sleep(2)
+def load_csv_fallback():
+    for path in CSV_CANDIDATES:
+        if not path.exists(): continue
+        try:
+            df = pd.read_csv(path)
+            rows = []
+            for row in df.to_dict(orient="records"):
+                item = _normalise(row, "project CSV cache")
+                if item: rows.append(item)
+            if rows: return rows, path.name
+        except Exception: continue
+    return [], None
 
-    return None
-
-
-# ============================================================
-# SAVE API RECORDS INTO MYSQL
-# ============================================================
+def load_simulated_demo_fallback(commodity=None, district=None):
+    """Last-resort clearly labelled simulated demo fallback when zero real/historical rows match."""
+    if not DEMO_CSV_PATH.exists():
+        return []
+    try:
+        df = pd.read_csv(DEMO_CSV_PATH)
+        if commodity:
+            df = df[df["commodity"].astype(str).str.lower().str.contains(commodity.strip().lower(), na=False)]
+        rows = []
+        for row in df.to_dict(orient="records"):
+            item = _normalise(row, "SIMULATED_DEMO_NOT_LIVE")
+            if item:
+                item["data_status"] = "SIMULATED_DEMO"
+                rows.append(item)
+        return rows
+    except Exception:
+        return []
+def _mysql():
+    if not DB_CONFIG["password"]: return None
+    try:
+        import mysql.connector
+        return mysql.connector.connect(**DB_CONFIG)
+    except Exception:
+        return None
 
 def save_market_records(records):
-    if not records:
-        print("No API records to save.")
-        return 0
-
-    connection = None
-    cursor = None
-    inserted = 0
-
+    """Idempotent SQL upsert; requires database/schema.sql to be applied."""
+    if not records: return {"saved": 0, "database": "not_configured"}
+    conn = _mysql()
+    if conn is None: return {"saved": 0, "database": "unavailable_or_not_configured"}
+    saved = 0
     try:
-        connection = get_db_connection()
-        cursor = connection.cursor()
+        cur = conn.cursor()
+        sql = """INSERT INTO market_prices
+        (state,district,market,commodity,variety,grade,arrival_date,min_price,max_price,modal_price,source)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE min_price=VALUES(min_price), max_price=VALUES(max_price),
+        modal_price=VALUES(modal_price), source=VALUES(source)"""
+        values = [(r["state"],r["district"],r["market"],r["commodity"],r["variety"],r["grade"],
+                   r["arrival_date"],r["min_price"],r["max_price"],r["modal_price"],r["source"]) for r in records]
+        cur.executemany(sql, values); conn.commit(); saved = cur.rowcount
+        cur.close()
+        return {"saved": saved, "database": "connected"}
+    except Exception as exc:
+        conn.rollback()
+        return {"saved": 0, "database": "schema_or_write_error", "detail": str(exc)[:250]}
+    finally: conn.close()
 
-        for record in records:
-            arrival_date = convert_date(record.get("arrival_date"))
-            if not arrival_date:
-                continue
-
-            state = clean_text(record.get("state"))
-            district = clean_text(record.get("district"))
-            market = clean_text(record.get("market"))
-            commodity = clean_text(record.get("commodity"))
-            variety = clean_text(record.get("variety"))
-            grade = clean_text(record.get("grade"))
-
-            if not state or not commodity:
-                continue
-
-            identity = (
-                state, district, market, commodity,
-                variety, grade, arrival_date
-            )
-
-            cursor.execute(
-                """
-                SELECT id
-                FROM market_prices
-                WHERE state = %s
-                  AND district = %s
-                  AND market = %s
-                  AND commodity = %s
-                  AND variety = %s
-                  AND grade = %s
-                  AND arrival_date = %s
-                LIMIT 1
-                """,
-                identity
-            )
-
-            if cursor.fetchone():
-                continue
-
-            cursor.execute(
-                """
-                INSERT INTO market_prices
-                (
-                    state, district, market, commodity,
-                    variety, grade, arrival_date,
-                    min_price, max_price, modal_price, source
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s)
-                """,
-                (
-                    state, district, market, commodity,
-                    variety, grade, arrival_date,
-                    record.get("min_price") or None,
-                    record.get("max_price") or None,
-                    record.get("modal_price") or None,
-                    "data.gov.in"
-                )
-            )
-            inserted += 1
-
-        connection.commit()
-        print("New records inserted:", inserted)
-        return inserted
-
-    except (mysql.connector.Error, ValueError) as error:
-        if connection and connection.is_connected():
-            connection.rollback()
-        print("DATABASE ERROR while saving API records:", error)
-        return 0
-
-    finally:
-        if cursor:
-            cursor.close()
-        if connection and connection.is_connected():
-            connection.close()
-
-
-# ============================================================
-# GET LATEST RECORD FOR EACH MARKET
-# ============================================================
-
-def get_market_prices(
-    commodity,
-    requested_date=None,
-    district=None,
-    market=None
-):
-    """
-    Return the latest available record per district/market for the
-    requested crop, on or before requested_date.
-    """
-    commodity = clean_text(commodity)
-    if not commodity:
-        return []
-
-    requested_date = convert_date(requested_date or date.today())
-    if not requested_date:
-        return []
-
-    aliases = get_commodity_aliases(commodity)
-    if not aliases:
-        return []
-
-    connection = None
-    cursor = None
-
+def _records_from_sql():
+    conn = _mysql()
+    if conn is None: return []
     try:
-        connection = get_db_connection()
-        cursor = connection.cursor(dictionary=True)
+        cur=conn.cursor(dictionary=True)
+        cur.execute("""SELECT state,district,market,commodity,variety,grade,arrival_date,
+        min_price,max_price,modal_price,source FROM market_prices
+        WHERE state='Karnataka' AND source <> 'SIMULATED_DEMO_NOT_LIVE'
+        ORDER BY arrival_date DESC""")
+        rows=cur.fetchall(); cur.close()
+        for r in rows:
+            if hasattr(r.get("arrival_date"), "isoformat"): r["arrival_date"]=r["arrival_date"].isoformat()
+            for num_k in ("min_price", "max_price", "modal_price"):
+                if r.get(num_k) is not None:
+                    r[num_k] = float(r[num_k])
+        return rows
+    except Exception: return []
+    finally: conn.close()
 
-        # One SQL placeholder for every alias.
-        commodity_conditions = " OR ".join(
-            ["LOWER(commodity) LIKE LOWER(%s)"] * len(aliases)
-        )
+def market_records(refresh=False):
+    api_state="not_requested"
+    records=[]
+    if refresh:
+        fetched=fetch_karnataka_prices()
+        if fetched is not None and fetched:
+            db=save_market_records(fetched)
+            records=fetched; api_state="connected"
+            return records, api_state, db, "A_LIVE_API"
+        api_state="missing_key_or_api_unavailable"
+    records=_records_from_sql()
+    if records:
+        return records, api_state, {"database":"connected"}, "B_VERIFIED_HISTORICAL"
+    records, filename=load_csv_fallback()
+    if records:
+        # Seed the SQL cache from the verified bundled CSV when MySQL is configured.
+        persistence = save_market_records(records)
+        return records, api_state, {"database": persistence.get("database"),
+                                    "saved_from_csv": persistence.get("saved", 0),
+                                    "fallback_file": filename}, "B_VERIFIED_HISTORICAL"
+    return [], api_state, {"database":"no_records","fallback_file":filename}, "UNAVAILABLE"
 
-        query = f"""
-            SELECT
-                state,
-                district,
-                market,
-                commodity,
-                variety,
-                grade,
-                arrival_date,
-                min_price,
-                max_price,
-                modal_price,
-                source
-            FROM market_prices
-            WHERE ({commodity_conditions})
-              AND LOWER(state) = LOWER(%s)
-              AND arrival_date <= %s
-        """
 
-        # IMPORTANT: Do not reassign/overwrite this list later.
-        # Parameter order exactly matches SQL placeholder order.
-        params = [f"%{alias}%" for alias in aliases]
-        params.extend(["Karnataka", requested_date])
-
-        if district:
-            query += " AND LOWER(district) LIKE LOWER(%s)"
-            params.append(f"%{clean_text(district)}%")
-
-        if market:
-            query += " AND LOWER(market) LIKE LOWER(%s)"
-            params.append(f"%{clean_text(market)}%")
-
-        query += " ORDER BY arrival_date DESC, modal_price DESC"
-
-        cursor.execute(query, tuple(params))
-        rows = cursor.fetchall()
-
-        latest_markets = {}
-        for row in rows:
-            key = (
-                clean_text(row.get("district")).casefold(),
-                clean_text(row.get("market")).casefold()
-            )
-            if key not in latest_markets:
-                latest_markets[key] = prepare_record(row, requested_date)
-
-        results = list(latest_markets.values())
-        results.sort(
-            key=lambda item: (
-                item.get("modal_price") is not None,
-                item.get("modal_price") or 0
+def _analyze_historical_trend(matched_rows, is_simulated=False):
+    if is_simulated:
+        return {
+            "status": "simulated_demo_only",
+            "dates_available": sorted({r["arrival_date"] for r in matched_rows}),
+            "trend_direction": "not_applicable",
+            "series": [],
+            "note": "SIMULATED DEMO DATA — synthetic values only; do not use for trend or selling decisions.",
+        }
+    by_date = {}
+    for r in matched_rows:
+        by_date.setdefault(r["arrival_date"], []).append(r["modal_price"])
+    dates = sorted(by_date.keys())
+    series = [
+        {
+            "date": d,
+            "avg_modal_price": round(sum(by_date[d]) / len(by_date[d]), 2),
+            "markets_reporting": len(by_date[d]),
+        }
+        for d in dates
+    ]
+    if len(dates) < 2:
+        return {
+            "status": "insufficient_history",
+            "dates_available": dates,
+            "trend_direction": "insufficient_data",
+            "series": series,
+            "note": (
+                f"Only {len(dates)} observation date ({dates[0]}) is available in verified records. "
+                "Multi-day price trends and arrival-driven oversupply predictions cannot be computed without fabricating data."
+                if dates else "No verified historical dates available."
             ),
-            reverse=True
-        )
-        return results
-
-    except (mysql.connector.Error, ValueError) as error:
-        print("DATABASE ERROR in get_market_prices:", error)
-        return []
-
-    finally:
-        if cursor:
-            cursor.close()
-        if connection and connection.is_connected():
-            connection.close()
-
-
-# ============================================================
-# GET ONE MARKET PRICE
-# ============================================================
-
-def get_market_price(
-    commodity,
-    requested_date=None,
-    district=None,
-    market=None
-):
-    requested_date = convert_date(requested_date or date.today())
-    if not requested_date:
-        return {
-            "status": "invalid_date",
-            "message": "Invalid requested date."
         }
-
-    results = get_market_prices(
-        commodity=commodity,
-        requested_date=requested_date,
-        district=district,
-        market=market
-    )
-
-    if not results:
-        return {
-            "status": "unavailable",
-            "commodity": clean_text(commodity),
-            "district": clean_text(district) or None,
-            "message": "No matching market price found in the database."
-        }
-
-    result = results[0]
-    result["requested_date"] = requested_date.isoformat()
-
-    if result["status"] == "exact_date_price":
-        result["message"] = "Price available for requested date."
-    else:
-        result["message"] = (
-            "Requested date price unavailable. "
-            "Showing the latest available earlier record."
-        )
-    return result
-
-
-# ============================================================
-# COMPARE MARKETS ACROSS KARNATAKA
-# ============================================================
-
-def compare_markets(commodity, requested_date=None):
-    requested_date = convert_date(requested_date or date.today())
-    if not requested_date:
-        return {
-            "status": "invalid_date",
-            "commodity": clean_text(commodity),
-            "message": "Invalid requested date."
-        }
-
-    results = get_market_prices(
-        commodity=commodity,
-        requested_date=requested_date
-    )
-
-    if not results:
-        return {
-            "status": "unavailable",
-            "commodity": clean_text(commodity),
-            "markets_checked": 0,
-            "top_5_markets": [],
-            "bottom_5_markets": [],
-            "message": "No market records found for this crop."
-        }
-
+    first_avg = series[0]["avg_modal_price"]
+    last_avg = series[-1]["avg_modal_price"]
+    pct_change = round(((last_avg - first_avg) / first_avg) * 100, 2) if first_avg else 0.0
+    direction = "upward" if pct_change > 2 else ("downward" if pct_change < -2 else "stable")
     return {
-        "status": "success",
-        "commodity": clean_text(commodity),
-        "requested_date": requested_date.isoformat(),
-        "markets_checked": len(results),
-        "top_5_markets": results[:5],
-        "bottom_5_markets": results[-5:]
+        "status": "available",
+        "dates_available": dates,
+        "trend_direction": direction,
+        "percent_change": pct_change,
+        "series": series,
+        "note": f"Observed average modal price moved {pct_change:+.2f}% across {len(dates)} available dates.",
     }
 
 
-# ============================================================
-# FARMER SELLING MARKET RECOMMENDATION
-# ============================================================
+def run_market_agent(commodity, farmer_district, requested_date=None, refresh_api=False, allow_demo_fallback=False):
+    commodity=(commodity or "").strip()
+    district=(farmer_district or "").strip()
+    if not commodity or not district:
+        return {"status":"invalid_input","message":"Crop and farmer district are required."}
+    target=_date(requested_date or date.today())
+    if not target: return {"status":"invalid_date","message":"Use YYYY-MM-DD for the requested date."}
 
-def recommend_selling_market(
-    commodity,
-    farmer_district,
-    requested_date=None
-):
-    commodity = clean_text(commodity)
-    farmer_district = clean_text(farmer_district)
-    requested_date = convert_date(requested_date or date.today())
+    records, api_status, persistence, data_category = market_records(refresh_api)
+    matched=[r for r in records if r["commodity"].casefold()==commodity.casefold()
+             or commodity.casefold() in r["commodity"].casefold()]
+    matched=[r for r in matched if _date(r["arrival_date"]) and _date(r["arrival_date"])<=target]
 
-    if not farmer_district:
-        return {
-            "status": "invalid_district",
-            "message": "Farmer district is required."
-        }
+    is_simulated = False
+    if not matched and allow_demo_fallback:
+        demo_rows = load_simulated_demo_fallback(commodity=commodity, district=district)
+        if demo_rows:
+            matched = demo_rows
+            data_category = "C_SIMULATED_DEMO"
+            is_simulated = True
 
-    if not requested_date:
-        return {
-            "status": "invalid_date",
-            "message": "Invalid requested date."
-        }
+    # Latest available record per market, not fabricated daily values.
+    latest={}
+    for r in sorted(matched,key=lambda x:x["arrival_date"],reverse=True):
+        latest.setdefault((r["district"].casefold(),r["market"].casefold()),r)
+    rows=sorted(latest.values(),key=lambda x:x["modal_price"],reverse=True)
 
-    markets = get_market_prices(
-        commodity=commodity,
-        requested_date=requested_date
-    )
+    schemes = get_relevant_schemes(district=district, crop_name=commodity)
 
-    if not markets:
-        return {
-            "status": "unavailable",
-            "commodity": commodity,
-            "farmer_district": farmer_district,
-            "message": "No market data available for this crop."
-        }
-
-    valid_markets = [
-        row for row in markets
-        if row.get("modal_price") is not None
-    ]
-
-    if not valid_markets:
+    if not rows:
         return {
             "status": "unavailable",
+            "agent": "AgriWise Market & Profit Strategist",
             "commodity": commodity,
-            "farmer_district": farmer_district,
-            "message": "Matching records do not contain modal prices."
-        }
-
-    local_markets = [
-        row for row in valid_markets
-        if clean_text(row.get("district")).casefold()
-        == farmer_district.casefold()
-    ]
-
-    local_best = (
-        max(local_markets, key=lambda row: row["modal_price"])
-        if local_markets else None
-    )
-    state_best = max(
-        valid_markets,
-        key=lambda row: row["modal_price"]
-    )
-
-    difference = None
-    if local_best:
-        difference = round(
-            state_best["modal_price"] - local_best["modal_price"],
-            2
-        )
-
-    return {
-        "status": "success",
-        "commodity": commodity,
-        "farmer_district": farmer_district,
-        "requested_date": requested_date.isoformat(),
-        "local_markets_found": len(local_markets),
-        "best_local_market": local_best,
-        "best_market_in_karnataka": state_best,
-        "modal_price_difference": difference,
-        "recommendation_note": (
-            "Compare transport, labour, loading, commission and other "
-            "selling costs before choosing a distant market. The highest "
-            "modal price is not necessarily the highest net return."
-        )
-    }
-
-
-# ============================================================
-# MAIN AGENT FUNCTION - FOR FASTAPI / OTHER AGENTS
-# ============================================================
-
-def run_market_agent(
-    commodity,
-    farmer_district,
-    requested_date=None,
-    refresh_api=False
-):
-    """
-    Example integration:
-        result = run_market_agent("Cucumber", "Mandya")
-
-    In the application, pass crop and district from the farmer form
-    or Agent 1 output. Do not hardcode either value.
-    """
-    commodity = clean_text(commodity)
-    farmer_district = clean_text(farmer_district)
-
-    if not commodity:
-        return {
-            "status": "invalid_input",
-            "message": "Crop name is required."
-        }
-
-    if not farmer_district:
-        return {
-            "status": "invalid_input",
-            "message": "Farmer district is required."
-        }
-
-    requested_date = convert_date(requested_date or date.today())
-    if not requested_date:
-        return {
-            "status": "invalid_date",
-            "message": "Please provide a valid date."
-        }
-
-    api_status = "not_requested"
-
-    if refresh_api:
-        records = fetch_karnataka_prices()
-        if records is not None:
-            save_market_records(records)
-            api_status = "fetch_completed"
-        else:
-            api_status = "api_failed_using_database"
-
-    market_prices = get_market_prices(
-        commodity=commodity,
-        requested_date=requested_date
-    )
-
-    if not market_prices:
-        return {
-            "status": "unavailable",
-            "agent": "AgriWise Market Agent",
-            "commodity": commodity,
-            "farmer_district": farmer_district,
-            "requested_date": requested_date.isoformat(),
+            "farmer_district": district,
+            "requested_date": target.isoformat(),
+            "data_category": data_category,
+            "is_simulated": False,
             "api_status": api_status,
-            "number_of_markets": 0,
+            "database": persistence,
+            "government_schemes": schemes,
             "message": (
-                "No matching price records were found in the database. "
-                "The crop may not be included in the imported dataset, "
-                "or the official commodity name may differ."
-            )
+                f"No verified Karnataka mandi record was found for '{commodity}' up to {target.isoformat()}. "
+                "No price or trend has been fabricated."
+            ),
         }
 
-    comparison = compare_markets(
-        commodity=commodity,
-        requested_date=requested_date
-    )
+    local=[r for r in rows if r["district"].casefold()==district.casefold()]
+    top_local=local[0] if local else None
+    top_state=rows[0]
+    modal_prices = [r["modal_price"] for r in rows if r.get("modal_price")]
+    min_modal = min(modal_prices) if modal_prices else None
+    max_modal = max(modal_prices) if modal_prices else None
+    median_modal = round(median(modal_prices), 2) if modal_prices else None
 
-    recommendation = recommend_selling_market(
-        commodity=commodity,
-        farmer_district=farmer_district,
-        requested_date=requested_date
-    )
+    trend_info = _analyze_historical_trend(matched, is_simulated=is_simulated)
 
-    local_price = get_market_price(
-        commodity=commodity,
-        requested_date=requested_date,
-        district=farmer_district
-    )
+    price_risks = []
+    if is_simulated:
+        price_risks.append("SIMULATED DEMO DATA ONLY — not actual APMC prices.")
+    else:
+        if min_modal and max_modal and max_modal > min_modal * 1.4:
+            price_risks.append(
+                f"Wide inter-market price spread observed (₹{min_modal:.0f} to ₹{max_modal:.0f}/quintal across Karnataka markets); "
+                "price depends strongly on grade, variety, and local mandi demand."
+            )
+        if trend_info["status"] == "insufficient_history":
+            price_risks.append(
+                "Arrival tonnage and multi-day price series are not available in this snapshot; "
+                "oversupply risk and future price forecasts cannot be reliably predicted."
+            )
+        elif trend_info.get("trend_direction") == "downward":
+            price_risks.append(
+                f"Recent observed modal prices show a downward drift ({trend_info.get('percent_change', 0):+.2f}%); "
+                "check local mandi arrivals before bulk dispatch."
+            )
+        if not top_local:
+            price_risks.append(
+                f"No direct observation found inside {district} district for the latest available date; "
+                "compare nearby district APMCs shown below."
+            )
 
-    exact_count = sum(
-        1 for row in market_prices
-        if row.get("status") == "exact_date_price"
-    )
+    strategy = [
+        (
+            f"Compare your nearest market ({top_local['market']} at ₹{top_local['modal_price']:.0f}/qtl on {top_local['arrival_date']}) "
+            f"against the highest observed Karnataka market ({top_state['market']}, {top_state['district']} at ₹{top_state['modal_price']:.0f}/qtl) "
+            "after subtracting transport, loading, mandi commission, and transit spoilage."
+            if top_local
+            else f"Highest observed Karnataka market is {top_state['market']} ({top_state['district']}) at ₹{top_state['modal_price']:.0f}/qtl ({top_state['arrival_date']}); evaluate transport distance and freight cost before dispatching outside {district}."
+        ),
+        "Sort and grade produce before taking it to the APMC yard; better grades typically fetch prices closer to the upper range.",
+        "Where the crop allows staggered harvesting or short-term curing/storage, avoid selling the entire harvest on a single low-price day.",
+        "Check e-NAM assaying/bidding and nearby Farmer Producer Organisations (FPOs) for collective transport and direct buyer linkages.",
+    ]
+
+    category_labels = {
+        "A_LIVE_API": "A · Live / Recently Retrieved AGMARKNET API Observations",
+        "B_VERIFIED_HISTORICAL": "B · Verified Historical Market Observations (SQL / Project CSV)",
+        "C_SIMULATED_DEMO": "C · SIMULATED DEMO DATA — NOT LIVE APMC PRICES",
+    }
+
+    latest_obs_date = max(r["arrival_date"] for r in rows)
+    earliest_obs_date = min(r["arrival_date"] for r in rows)
 
     return {
         "status": "success",
-        "agent": "AgriWise Market Agent",
+        "agent": "AgriWise Market & Profit Strategist",
         "commodity": commodity,
-        "farmer_district": farmer_district,
-        "requested_date": requested_date.isoformat(),
+        "farmer_district": district,
+        "requested_date": target.isoformat(),
+        "data_category": data_category,
+        "data_category_label": category_labels.get(data_category, data_category),
+        "is_simulated": is_simulated,
         "api_status": api_status,
-        "number_of_markets": len(market_prices),
-        "markets_with_exact_date_records": exact_count,
-        "farmer_district_price": local_price,
-        "market_prices": market_prices,
-        "market_comparison": comparison,
-        "selling_recommendation": recommendation,
-        "data_note": (
-            "Prices come from records stored in MySQL. Each record "
-            "includes its actual arrival date. Historical records are "
-            "identified and must not be treated as today's prices. "
-            "Recommendations compare modal prices and do not deduct "
-            "transport or other selling costs."
-        )
+        "database": persistence,
+        "records_found": len(rows),
+        "available_crops": len(set(r["commodity"] for r in records)) if records else 0,
+        "available_districts": len(set(r["district"] for r in records)) if records else 0,
+        "data_date_range": {"from": earliest_obs_date, "to": latest_obs_date},
+        "best_local_market": top_local,
+        "best_market_in_karnataka": top_state,
+        "top_markets": rows[:10],
+        "market_records": rows[:100],
+        # Structured 8-part Agent 4 report (Section 6.7)
+        "market_snapshot": {
+            "commodity": commodity,
+            "markets_with_observations": len(rows),
+            "latest_observation_date": latest_obs_date,
+            "min_modal_price": min_modal,
+            "median_modal_price": median_modal,
+            "max_modal_price": max_modal,
+            "best_local_market": top_local,
+            "best_state_market": top_state,
+            "price_unit": "INR per quintal (₹/quintal, wholesale)",
+        },
+        "historical_price_trend": trend_info,
+        "current_observations": rows[:30],
+        "price_risks": price_risks,
+        "marketing_strategy": strategy,
+        "strategy": strategy,
+        "nearby_markets": {
+            "local_district_markets": local,
+            "top_karnataka_markets": rows[:10],
+        },
+        "government_schemes": schemes,
+        "data_freshness_status": {
+            "category": data_category,
+            "label": category_labels.get(data_category, data_category),
+            "is_simulated": is_simulated,
+            "api_status": api_status,
+            "latest_observation_date": latest_obs_date,
+            "database_status": persistence,
+        },
+        "data_disclaimer": (
+            "AGMARKNET modal prices are wholesale observations (typically ₹/quintal), not guaranteed farm-gate sale prices. "
+            "Missing dates are not interpolated; observation dates are shown explicitly."
+        ),
     }
 
 
-# ============================================================
-# TERMINAL TEST
-# ============================================================
-
-def main():
-    print("\nAGRIWISE - MARKET AGENT")
-    print("=" * 45)
-
-    commodity = input("Enter crop name: ").strip()
-    farmer_district = input("Enter farmer district: ").strip()
-
-    refresh = input(
-        "Fetch new data from API? (y/n): "
-    ).strip().casefold()
-
-    result = run_market_agent(
-        commodity=commodity,
-        farmer_district=farmer_district,
-        requested_date=date.today(),
-        refresh_api=(refresh == "y")
-    )
-
-    print("\nAGRIWISE MARKET ANALYSIS")
-    print("=" * 45)
-
-    if result.get("status") != "success":
-        print(result)
-        return
-
-    print("Crop:", result["commodity"])
-    print("Farmer district:", result["farmer_district"])
-    print("Markets found:", result["number_of_markets"])
-    print(
-        "Exact-date records:",
-        result["markets_with_exact_date_records"]
-    )
-    print("API status:", result["api_status"])
-
-    print("\nFARMER DISTRICT PRICE")
-    print(result["farmer_district_price"])
-
-    print("\nTOP 5 MARKETS")
-    for market_row in result["market_comparison"]["top_5_markets"]:
-        print(
-            market_row["market"],
-            "|", market_row["district"],
-            "| Commodity:", market_row["commodity"],
-            "| Modal price:", market_row["modal_price"],
-            "| Arrival date:", market_row["arrival_date"]
-        )
-
-    print("\nBOTTOM 5 MARKETS")
-    for market_row in result["market_comparison"]["bottom_5_markets"]:
-        print(
-            market_row["market"],
-            "|", market_row["district"],
-            "| Modal price:", market_row["modal_price"],
-            "| Arrival date:", market_row["arrival_date"]
-        )
-
-    print("\nSELLING MARKET RECOMMENDATION")
-    print(result["selling_recommendation"])
-
-    print("\nDATA NOTE")
-    print(result["data_note"])
-
-
-if __name__ == "__main__":
-    main()
+def get_market_summary(refresh=False):
+    records, api_status, persistence, data_category = market_records(refresh)
+    return {"status":"success" if records else "unavailable","api_status":api_status,
+        "data_category": data_category,
+        "is_simulated": data_category == "C_SIMULATED_DEMO",
+        "database":persistence,"record_count":len(records),
+        "crop_count":len(set(r["commodity"] for r in records)),
+        "district_count":len(set(r["district"] for r in records)),
+        "latest_date":max((r["arrival_date"] for r in records),default=None),
+        "records":sorted(records,key=lambda r:r["arrival_date"],reverse=True)[:500],
+        "disclaimer":"Only verified source records are shown (excluding simulated demo rows). No synthetic crop prices or missing-day records are generated."}

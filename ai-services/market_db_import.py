@@ -1,16 +1,20 @@
 
 import pandas as pd
 import mysql.connector
+import os
 from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 BASE_DIR = Path(__file__).resolve().parent
 CSV_FILE = BASE_DIR / "karnataka_cleaned_prices.csv"
 
 DB_CONFIG = {
-    "host": "localhost",
-    "user": "root",
-    "password": "appu@123",
-    "database": "agriwise_db"
+    "host": os.getenv("MYSQL_HOST", "localhost"),
+    "port": int(os.getenv("MYSQL_PORT", "3306")),
+    "user": os.getenv("MYSQL_USER", "root"),
+    "password": os.getenv("MYSQL_PASSWORD", ""),
+    "database": os.getenv("MYSQL_DATABASE", "agriwise_db")
 }
 
 def main():

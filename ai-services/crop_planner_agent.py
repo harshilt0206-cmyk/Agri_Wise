@@ -21,7 +21,9 @@ from itertools import combinations
 
 from crop_recommendation import (
     rank_crop_candidates,
-    get_cost_range
+    get_cost_range,
+    get_duration_range,
+    extract_water_level,
 )
 
 from crop_data import CROP_DATABASE
@@ -169,9 +171,63 @@ def calculate_plan_score(crops):
 # 4. CHECK PLAN INVESTMENT
 # ============================================================
 
+def _crops_water_compatible(crops):
+    """Avoid pairing very high waterlogging-tolerant crops with very low/waterlogging-sensitive crops."""
+    levels = [
+        extract_water_level(c.get("profile", {}).get("water_requirement"))
+        for c in crops
+    ]
+    levels = [l for l in levels if l]
+    if ("very high" in levels or "high" in levels) and ("very low" in levels or "low" in levels):
+        return False
+    return True
+
+
+def _format_duration_display(profile, fallback_days):
+    low, high = get_duration_range(profile)
+    if low is not None and high is not None:
+        if int(low) == int(high):
+            return f"{int(low)} days"
+        return f"{int(low)}–{int(high)} days"
+    if fallback_days is not None:
+        return f"~{int(fallback_days)} days"
+    return "Duration varies / see profile"
+
+
+def _compute_land_shares(crops, land_area):
+    """
+    Allocate land proportionally (100% total, never exceeding farmer land).
+    Shorter-duration / lower-cost crops or primary crops get balanced practical shares.
+    """
+    n = len(crops)
+    if n == 2:
+        pcts = [55, 45]
+    elif n == 3:
+        pcts = [40, 35, 25]
+    elif n == 4:
+        pcts = [30, 25, 25, 20]
+    else:
+        base = round(100 / n)
+        pcts = [base] * n
+        pcts[0] += 100 - sum(pcts)
+    # Sort crops by suitability so highest suitability receives the largest share
+    ordered = sorted(crops, key=lambda c: c.get("suitability_score", 0), reverse=True)
+    shares = []
+    acres_used = 0.0
+    for idx, crop in enumerate(ordered):
+        pct = pcts[idx]
+        if idx == len(ordered) - 1:
+            acres = round(max(0.0, land_area - acres_used), 3)
+        else:
+            acres = round(land_area * (pct / 100.0), 3)
+            acres_used += acres
+        shares.append((crop, pct, acres, round(acres * 40.0, 1)))
+    return shares
+
+
 def calculate_plan_cost(crops, land_area):
 
-    area_per_crop = land_area / len(crops)
+    shares = _compute_land_shares(crops, land_area)
 
     total_low = 0
     total_high = 0
@@ -180,7 +236,7 @@ def calculate_plan_cost(crops, land_area):
 
     crop_details = []
 
-    for crop in crops:
+    for crop, pct, area_acres, area_guntas in shares:
 
         profile = crop.get("profile", {})
 
@@ -195,8 +251,8 @@ def calculate_plan_cost(crops, land_area):
 
         else:
 
-            crop_low = round(low * area_per_crop, 2)
-            crop_high = round(high * area_per_crop, 2)
+            crop_low = round(low * area_acres, 2)
+            crop_high = round(high * area_acres, 2)
 
             total_low += crop_low
             total_high += crop_high
@@ -207,13 +263,21 @@ def calculate_plan_cost(crops, land_area):
 
             "category": crop["category"],
 
-            "allocated_land_acres": round(
-                area_per_crop, 3
-            ),
+            "allocated_land_acres": area_acres,
+
+            "allocated_land_guntas": area_guntas,
+
+            "allocation_percentage": pct,
 
             "suitability_score": crop["suitability_score"],
 
             "duration_days": crop.get("duration_days"),
+
+            "duration_display": _format_duration_display(profile, crop.get("duration_days")),
+
+            "water_requirement": profile.get("water_requirement", "Not specified"),
+
+            "growing_seasons": profile.get("growing_seasons", []),
 
             "risk_level": crop.get("risk_level", "Unknown"),
 
@@ -294,7 +358,53 @@ def check_budget(total_cost, budget, all_costs_known):
 # 6. BUILD ONE PLAN
 # ============================================================
 
-def build_plan_details(crops, land_area, budget, plan_number):
+def _derive_plan_theme(crop_details, plan_number):
+    cats = [c["category"].replace("_", " ").title() for c in crop_details]
+    unique_cats = list(dict.fromkeys(cats))
+    durations = [c["duration_days"] for c in crop_details if c.get("duration_days") is not None]
+    if durations and max(durations) - min(durations) >= 60:
+        return f"Plan {plan_number}: Staggered Harvest ({' + '.join(unique_cats[:3])})"
+    if len(unique_cats) >= 2:
+        return f"Plan {plan_number}: Diversified {' & '.join(unique_cats[:2])} Mix"
+    return f"Plan {plan_number}: Mixed {unique_cats[0] if unique_cats else 'Crop'} Combination"
+
+
+def _build_harvest_period(crop_details):
+    months = []
+    for c in crop_details:
+        for m in c.get("harvesting_months") or []:
+            if m not in months:
+                months.append(m)
+    if months:
+        return f"Profile harvesting months: {', '.join(months[:6])}"
+    durations = [c["duration_days"] for c in crop_details if c.get("duration_days") is not None]
+    if durations:
+        return f"Approximately {int(min(durations))} to {int(max(durations))} days after sowing/planting (season-dependent)"
+    return "Depends on sowing season and local variety"
+
+
+def _build_plan_reason(crop_details, budget_status, water_compatible):
+    names = ", ".join(c["crop_name"] for c in crop_details)
+    cats = list(dict.fromkeys(c["category"].replace("_", " ") for c in crop_details))
+    durations = [c["duration_days"] for c in crop_details if c.get("duration_days") is not None]
+    line1 = f"Combines {names} across {', '.join(cats)} to avoid relying on a single crop."
+    if durations and max(durations) - min(durations) >= 45:
+        line2 = f"Staggers harvest timelines (~{int(min(durations))} to {int(max(durations))} days) so cash flow and labour are spread out."
+    else:
+        line2 = "Matches your selected categories and local agro-climatic profile while balancing land allocation."
+    line3 = (
+        "Water requirements are compatible across the selected plots"
+        if water_compatible
+        else "Group plots by irrigation schedule because water needs differ slightly"
+    )
+    if budget_status == "Within estimated budget":
+        line3 += " and estimated cultivation cost is within your budget."
+    else:
+        line3 += f" ({budget_status.lower()})."
+    return f"{line1} {line2} {line3}"
+
+
+def build_plan_details(crops, land_area, budget, plan_number, custom_name=None):
 
     crop_details, total_cost, all_costs_known = (
         calculate_plan_cost(crops, land_area)
@@ -315,52 +425,89 @@ def build_plan_details(crops, land_area, budget, plan_number):
     if duration_values:
 
         duration_range = {
-            "minimum_days": min(duration_values),
-            "maximum_days": max(duration_values)
+            "minimum_days": int(min(duration_values)),
+            "maximum_days": int(max(duration_values))
         }
 
     else:
 
         duration_range = None
 
+    budget_status = check_budget(total_cost, budget, all_costs_known)
+    water_compatible = _crops_water_compatible(crops)
+
+    risks = []
+    for c in crop_details:
+        for w in (c.get("warnings") or []):
+            msg = f"{c['crop_name']}: {w}"
+            if msg not in risks:
+                risks.append(msg)
+    if not water_compatible:
+        risks.append("Crops in this plan have contrasting water needs; keep separate irrigation blocks.")
+    if budget_status == "Estimated cost exceeds budget":
+        risks.append("Estimated investment exceeds stated budget; consider reducing high-input crop area.")
+    if not risks:
+        risks.append("Weather variability, pest pressure, and market price fluctuations can still affect returns.")
+
+    sources = []
+    statuses = []
+    for c in crop_details:
+        st = c.get("data_status")
+        if st and st not in statuses:
+            statuses.append(st)
+        for s in (c.get("source_name") or []):
+            if s and s not in sources:
+                sources.append(s)
+
     return {
 
-        "plan_name": f"Mixed Crop Plan {plan_number}",
+        "plan_name": custom_name or _derive_plan_theme(crop_details, plan_number),
 
         "number_of_crops": len(crops),
 
         "crops": crop_details,
 
-        "total_land_acres": land_area,
+        "total_land_acres": round(land_area, 3),
+
+        "total_allocation_percentage": sum(c["allocation_percentage"] for c in crop_details),
 
         "estimated_total_cost": total_cost,
 
-        "budget_status": check_budget(
-            total_cost,
-            budget,
-            all_costs_known
-        ),
+        "budget_status": budget_status,
 
         "average_suitability_score": average_suitability,
 
         "crop_duration_range": duration_range,
 
+        "water_requirement_summary": ", ".join(
+            f"{c['crop_name']}: {c['water_requirement']}" for c in crop_details
+        ),
+
+        "expected_harvest_period": _build_harvest_period(crop_details),
+
+        "recommendation_reason": _build_plan_reason(crop_details, budget_status, water_compatible),
+
+        "risks_and_limitations": risks[:6],
+
+        "verification_status": {
+            "data_statuses": statuses,
+            "sources": sources,
+            "note": "Indicative profile values; verify local variety, spacing, and costs with your KVK/RSK."
+        },
+
         "compatibility_status": (
-            "Not verified. Crop compatibility, spacing, "
-            "intercropping suitability and planting arrangements "
-            "require separate agricultural validation."
+            "Water regimes checked for basic compatibility; verify exact spacing and intercropping layout locally."
+            if water_compatible
+            else "Contrasting water requirements detected; cultivate in separate bunded/irrigated plots."
         ),
 
         "land_allocation_status": (
-            "Provisional equal allocation. Actual allocation "
-            "must consider land shape, crop spacing, irrigation "
-            "and cultivation requirements."
+            "Total allocation equals 100% of available land (never exceeds farmer land). Adjust plot boundaries for land shape and irrigation."
         ),
 
         "important_note": (
-            "This is a decision-support estimate, not a guarantee "
-            "of profit or zero loss. Verify local costs, crop "
-            "suitability, season and market conditions before planting."
+            "This is a risk-aware decision-support option, not a guarantee of zero loss, fixed yield, or profit. "
+            "Verify local costs, crop suitability, season, and market demand before planting."
         )
 
     }
@@ -450,6 +597,92 @@ def generate_plans_by_combination(
         })
 
     return all_plan_groups
+
+
+def generate_five_alternative_plans(ranked_crops, land_area, budget, selected_categories=None):
+    """
+    Generate FIVE distinct, compatible, risk-aware alternative farming plans
+    combining 2-4 crops across the farmer's chosen categories and budget.
+    """
+    pool = ranked_crops[:15]
+    candidates = []
+    for size in (2, 3, 4):
+        if len(pool) < size:
+            continue
+        for comb in combinations(pool, size):
+            crops = list(comb)
+            if not _crops_water_compatible(crops):
+                continue
+            cats = set()
+            for c in crops:
+                cats.update(c.get("categories", [c.get("category")]))
+            base_score = calculate_plan_score(crops)
+            if selected_categories:
+                cat_cov = len(cats & set(selected_categories))
+                base_score += cat_cov * 3
+            _, total_cost, all_known = calculate_plan_cost(crops, land_area)
+            b_status = check_budget(total_cost, budget, all_known)
+            if budget is not None and all_known:
+                if b_status == "Within estimated budget":
+                    base_score += 8
+                elif b_status == "May fit budget; verify actual costs":
+                    base_score += 3
+                else:
+                    base_score -= 10
+            candidates.append({
+                "crops": crops,
+                "score": round(base_score, 2),
+                "size": size,
+                "names": frozenset(c["crop_name"] for c in crops),
+            })
+
+    if not candidates and len(pool) >= 2:
+        for comb in combinations(pool[:8], 2):
+            crops = list(comb)
+            candidates.append({
+                "crops": crops,
+                "score": calculate_plan_score(crops),
+                "size": 2,
+                "names": frozenset(c["crop_name"] for c in crops),
+            })
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+
+    selected = []
+    used_sets = []
+    desired_sizes = [2, 3, 2, 3, 4]
+    for target_size in desired_sizes:
+        for item in candidates:
+            if item["size"] != target_size:
+                continue
+            if any(len(item["names"] & u) >= len(item["names"]) for u in used_sets):
+                continue
+            if sum(1 for u in used_sets if len(item["names"] & u) >= max(2, len(item["names"]) - 1)) >= 2:
+                continue
+            selected.append(item)
+            used_sets.append(item["names"])
+            break
+
+    if len(selected) < 5:
+        for item in candidates:
+            if len(selected) >= 5:
+                break
+            if item["names"] in used_sets:
+                continue
+            selected.append(item)
+            used_sets.append(item["names"])
+
+    plans = []
+    for idx, item in enumerate(selected[:5], start=1):
+        plan = build_plan_details(
+            crops=item["crops"],
+            land_area=land_area,
+            budget=budget,
+            plan_number=idx,
+        )
+        plan["plan_score"] = item["score"]
+        plans.append(plan)
+    return plans
 
 
 # ============================================================
@@ -563,6 +796,13 @@ def run_crop_planner_agent(
         plans_per_size=plans_per_size
     )
 
+    five_plans = generate_five_alternative_plans(
+        ranked_crops=ranked_crops,
+        land_area=land_area,
+        budget=budget,
+        selected_categories=farmer_input.get("selected_categories", []),
+    )
+
     total_plans = sum(
         group["generated_plans"]
         for group in plan_groups
@@ -579,6 +819,10 @@ def run_crop_planner_agent(
             "land_area_acres": land_area,
 
             "district": farmer_input.get("district"),
+
+            "taluk": farmer_input.get("taluk"),
+
+            "agro_climatic_zone": farmer_input.get("agro_climatic_zone"),
 
             "selected_categories": farmer_input.get(
                 "selected_categories", []
@@ -607,6 +851,8 @@ def run_crop_planner_agent(
         },
 
         "top_five_crop_recommendations": top_crops,
+
+        "five_alternative_plans": five_plans,
 
         "mixed_crop_plans": plan_groups,
 
@@ -688,7 +934,19 @@ def get_category_key(preference):
 
         "spices": ["spices"],
 
-        "fodder": ["fodder"]
+        "flower": ["flowers"],
+
+        "flowers": ["flowers"],
+
+        "fodder": ["fodder_crops", "fodder"],
+
+        "fodder crops": ["fodder_crops"],
+
+        "tree": ["trees_and_multipurpose_crops"],
+
+        "trees": ["trees_and_multipurpose_crops"],
+
+        "trees and multipurpose crops": ["trees_and_multipurpose_crops"],
 
     }
 
@@ -828,21 +1086,18 @@ def normalize_agent1_output(
 
     farmer_input["selected_categories"] = mapped_categories
 
-    # Normalize water availability only when explicit
-    raw_water = farmer_input.get("water_availability")
-
-    water_level = normalize(raw_water)
-
-    if water_level in ("low", "medium", "high"):
-
+    # Normalize water availability using canonical extractor
+    raw_water = farmer_input.get("water_availability") or farmer_input.get("irrigation_source")
+    water_level = extract_water_level(raw_water)
+    if water_level:
+        if water_level == "very low":
+            water_level = "low"
+        elif water_level == "very high":
+            water_level = "high"
         farmer_input["water_availability"] = water_level
-
     else:
-
         farmer_input["water_availability"] = None
-
         if raw_water not in (None, ""):
-
             farmer_input["water_availability_note"] = str(raw_water)
 
     # Do not invent missing numeric values

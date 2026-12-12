@@ -5397,13 +5397,14 @@ FODDER_WITH_MISSING_DATA = [
     or not CROP_PROFILES[crop].get("green_fodder_yield_tonnes_per_acre_per_year")
 ]
 
-print("Fodder profiles added:", len(FODDER_DETAILS))
-print("Fodder profiles populated:", sum(
-    1 for crop in FODDER_DETAILS
-    if crop in CROP_PROFILES
-    and CROP_PROFILES[crop].get("green_fodder_yield_tonnes_per_acre_per_year")
-))
-print("Fodder profiles missing data:", FODDER_WITH_MISSING_DATA)
+if __name__ == "__main__":
+    print("Fodder profiles added:", len(FODDER_DETAILS))
+    print("Fodder profiles populated:", sum(
+        1 for crop in FODDER_DETAILS
+        if crop in CROP_PROFILES
+        and CROP_PROFILES[crop].get("green_fodder_yield_tonnes_per_acre_per_year")
+    ))
+    print("Fodder profiles missing data:", FODDER_WITH_MISSING_DATA)
 
 
 # ============================================================
@@ -5837,13 +5838,14 @@ TREE_MISSING = [
     or not CROP_PROFILES[crop].get("first_harvest_years_range")
 ]
 
-print("Tree catalogue entries:", len(TREE_DETAILS))
-print("Tree profiles populated:", sum(
-    1 for crop in TREE_DETAILS
-    if crop in CROP_PROFILES
-    and CROP_PROFILES[crop].get("establishment_cost_per_acre")
-))
-print("Tree profiles missing:", TREE_MISSING)
+if __name__ == "__main__":
+    print("Tree catalogue entries:", len(TREE_DETAILS))
+    print("Tree profiles populated:", sum(
+        1 for crop in TREE_DETAILS
+        if crop in CROP_PROFILES
+        and CROP_PROFILES[crop].get("establishment_cost_per_acre")
+    ))
+    print("Tree profiles missing:", TREE_MISSING)
 
 
 

@@ -1,55 +1,29 @@
-﻿# Environment variables and secrets
+
+
+# Secrets and local configuration
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 
-# Node.js
-node_modules/
-dist/
-build/
-npm-debug.log*
-
-# Python
+# Python generated files and environments
 __pycache__/
 *.py[cod]
 .venv/
 venv/
-env/
-.pytest_cache/
-
-# Logs
-*.log
-
-# Private farmer data and uploads
-uploads/
-private-data/
-farmer-uploads/
-
-# Operating system
-.DS_Store
-Thumbs.db
-# Python environments
-__pycache__/
-*.pyc
-.venv/
-venv/
 langflow-env/
 
-# Secrets
-.env
-.env.*
-!.env.example
-
-# Node
+# Frontend generated files
 node_modules/
 dist/
 
-# Temporary files
-*.log
-*.tmp
-
-# Archives
-*.zip
-
-# Local extracted farmer data
+# Private farmer uploads and local extracted records
+ai-services/uploads/*
+!ai-services/uploads/.gitkeep
 ai-services/soil_report_extracted.txt
+
+# Archives and logs
+*.zip
+*.log

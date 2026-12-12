@@ -4,7 +4,7 @@ import os
 import re
 import urllib.request
 import urllib.error
-from gemini_service import analyze_crop_image
+from gemini_service import analyze_crop_image, is_gemini_available
 from crop_disease_database import (
     match_ai_disease_results,
     get_symptom_guidance,
@@ -461,6 +461,7 @@ def encode_images(image_paths):
 def build_disease_prompt(
     crop_name,
     crop_category,
+    symptoms=None,
     crop_age=None,
     crop_stage=None,
     affected_area=None,
@@ -472,6 +473,7 @@ Your task is to analyse the uploaded crop photographs carefully.
 FARMER INFORMATION:
 Crop: {crop_name}
 Crop category: {crop_category}
+Farmer-reported symptoms: {symptoms or "Not provided"}
 Crop age: {crop_age or "Not provided"}
 Crop growth stage: {crop_stage or "Not provided"}
 Affected area: {affected_area or "Not provided"}
@@ -511,12 +513,12 @@ Extensive damage, serious wilting, major stem damage or
 rapidly spreading symptoms.
 If severity cannot be determined, return "uncertain".
 MEDICINE DECISION:
-\- Low severity: normally suggest monitoring and appropriate
+- Low severity: normally suggest monitoring and appropriate
   natural or cultural management first.
-\- Moderate severity: suggest management and expert assessment.
+- Moderate severity: suggest management and expert assessment.
   Do not automatically prescribe a pesticide.
-\- High severity: advise prompt agricultural expert assessment.
-\- Uncertain severity: do not recommend chemical treatment
+- High severity: advise prompt agricultural expert assessment.
+- Uncertain severity: do not recommend chemical treatment
   without further inspection.
 NATURAL GUIDANCE:
 Suggest only reasonable crop-care actions.
@@ -568,13 +570,47 @@ evidence to suggest a probable match.
 # ============================================================
 # 9. OLLAMA VISION REQUEST
 # ============================================================
-def call_vision_model(prompt, image_paths):
+def _call_ollama_vision(prompt, image_paths):
+    encoded = encode_images(image_paths)
+    payload = {
+        "model": VISION_MODEL,
+        "prompt": prompt,
+        "images": encoded,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        text = (data.get("response") or "").strip()
+        if not text:
+            raise ValueError("Ollama Vision returned an empty response.")
+        return text
 
+
+def call_vision_model(prompt, image_paths):
     if not image_paths:
         raise ValueError("No crop image provided.")
 
-    # Send all selected image paths in one Gemini request.
-    return analyze_crop_image(prompt, image_paths)
+    gemini_error = None
+    if is_gemini_available():
+        try:
+            return analyze_crop_image(prompt, image_paths), "gemini-3.5-flash-lite"
+        except Exception as err:
+            gemini_error = err
+
+    try:
+        return _call_ollama_vision(prompt, image_paths), VISION_MODEL
+    except Exception as ollama_err:
+        if gemini_error:
+            raise RuntimeError(
+                f"Both Gemini Vision ({gemini_error}) and Ollama Vision ({ollama_err}) failed."
+            ) from ollama_err
+        raise RuntimeError(f"Vision analysis unavailable: {ollama_err}") from ollama_err
 # ============================================================
 # 10. JSON PARSING
 # ============================================================
@@ -995,10 +1031,31 @@ def build_farmer_friendly_response(result):
         )
 
     # Step 6: Final farmer report.
+    probable_diseases = []
+    for m in matches[:3]:
+        probable_diseases.append({
+            "disease_name": m.get("disease_name", "Unknown"),
+            "cause_type": m.get("cause_type", "unknown"),
+            "confidence": m.get("confidence", 0),
+            "visible_symptoms": m.get("matching_symptoms") or analysis.get("visible_symptoms", []),
+            "explanation": (
+                f"{m.get('reason') or 'Visible signs appear consistent with this condition.'} "
+                "This is a visual possibility only and cannot confirm the diagnosis without lab/expert check."
+            ),
+            "recommended_next_action": (
+                m.get("alternative_explanation")
+                or "Inspect nearby plants and confirm with a local KVK or agricultural officer before chemical spraying."
+            ),
+        })
+
     return {
         "crop": result.get(
             "crop_information", {}
         ).get("crop", "Unknown"),
+
+        "image_quality": analysis.get("image_quality", "unknown"),
+
+        "visible_symptoms": analysis.get("visible_symptoms", []),
 
         "severity": analysis.get(
             "overall_severity", "uncertain"
@@ -1006,11 +1063,21 @@ def build_farmer_friendly_response(result):
 
         "probable_disease": probable,
 
+        "probable_diseases": probable_diseases,
+
         "database_check": database_status,
 
         "medicine_suggestion": medicine,
 
+        "chemical_management": {
+            "status": pesticides.get("status", "not_available"),
+            "message": pesticides.get("message", medicine),
+            "products": products,
+        },
+
         "natural_method": natural_text,
+
+        "natural_management": natural_items,
 
         "farmer_suggestion": suggestion,
 
@@ -1027,17 +1094,19 @@ def build_farmer_friendly_response(result):
 def run_crop_disease_agent(
     crop_name,
     image_paths,
+    symptoms=None,
     crop_age=None,
     crop_stage=None,
     affected_area=None,
     spread=None
 ):
     """
-    Main Agent 3 function using Gemini Vision.
+    Main Agent 3 function using Gemini Vision (with Ollama Vision fallback).
 
     Inputs:
         crop_name: Farmer's crop name
         image_paths: One to three image paths
+        symptoms: Optional farmer-observed symptoms
         crop_age: Optional crop age
         crop_stage: Optional crop stage
         affected_area: Optional affected area
@@ -1051,18 +1120,28 @@ def run_crop_disease_agent(
     if not crop_name or not str(crop_name).strip():
         raise ValueError("Crop name is required.")
 
-    crop_recognition = recognize_crop_name(crop_name)
+    raw_crop = str(crop_name).strip()
+    crop_recognition = recognize_crop_name(raw_crop)
 
-    if not crop_recognition.get("success"):
+    if crop_recognition.get("success"):
+        crop_name = crop_recognition["recognized_crop"]
+        crop_info = get_crop_information(crop_name)
+        crop_info["recognition"] = crop_recognition
+    elif crop_recognition.get("status") == "crop_confirmation_required":
         return {
             "success": False,
-            "status": crop_recognition.get(
-                "status", "crop_not_recognized"
-            ),
-            "crop_recognition": crop_recognition
+            "status": "crop_confirmation_required",
+            "crop_recognition": crop_recognition,
         }
-
-    crop_name = crop_recognition["recognized_crop"]
+    else:
+        # Allow "Other" or uncatalogued crops to still be visually inspected
+        crop_name = raw_crop
+        crop_info = {
+            "crop": raw_crop,
+            "category": "other",
+            "crop_found_in_catalogue": False,
+            "recognition": crop_recognition,
+        }
 
     # Step 1: Validate images.
     paths = normalize_image_paths(image_paths)
@@ -1077,32 +1156,22 @@ def run_crop_disease_agent(
             )
         }
 
-    # Step 2: Crop information.
-    crop_info = get_crop_information(crop_name)
-    crop_info["recognition"] = crop_recognition
-
-    # Step 3: Use original image paths for Gemini.
-    # Current Gemini service accepts one image per request.
-    gemini_image_path = paths
-
-    # Step 4: Build disease analysis prompt.
+    # Step 2: Build disease analysis prompt.
     prompt = build_disease_prompt(
         crop_name=crop_name,
         crop_category=crop_info["category"],
+        symptoms=symptoms,
         crop_age=crop_age,
         crop_stage=crop_stage,
         affected_area=affected_area,
         spread=spread
     )
 
-    # Step 5: Run Gemini vision model.
-    raw_response = call_vision_model(
-        prompt,
-        gemini_image_path
-    )
+    # Step 3: Run vision model (Gemini primary, Ollama Vision fallback).
+    raw_response, model_used = call_vision_model(prompt, paths)
 
-    # Step 6: Parse response.
-    # Retry once if Gemini returns malformed JSON.
+    # Step 4: Parse response.
+    # Retry once if model returns malformed JSON.
     try:
         analysis = parse_ai_json(raw_response)
 
@@ -1119,11 +1188,7 @@ def run_crop_disease_agent(
         )
 
         try:
-            retry_response = call_vision_model(
-                retry_prompt,
-                gemini_image_path
-            )
-
+            retry_response, model_used = call_vision_model(retry_prompt, paths)
             analysis = parse_ai_json(retry_response)
 
         except Exception as retry_error:
@@ -1133,7 +1198,7 @@ def run_crop_disease_agent(
                 f"retry: {retry_error}"
             )
 
-    # Step 7: Validate AI response.
+    # Step 5: Validate AI response.
     analysis = validate_analysis(analysis)
 
     # Match AI disease predictions with crop disease database.
@@ -1142,39 +1207,46 @@ def run_crop_disease_agent(
         analysis.get("possible_matches", [])
     )
 
-    symptom_database_result = get_symptom_guidance(
-        analysis.get("visible_symptoms", [])
-    )
+    symptom_inputs = list(analysis.get("visible_symptoms", []))
+    if symptoms:
+        symptom_inputs.append(symptoms)
+    symptom_database_result = get_symptom_guidance(symptom_inputs)
 
-    # Step 8: Make severity decision.
-    treatment_decision = make_treatment_decision(
-        analysis
-    )
+    # Step 6: Make severity decision.
+    treatment_decision = make_treatment_decision(analysis)
 
-    # Step 9: Natural guidance.
-    natural_guidance = build_natural_guidance(
-        analysis
-    )
+    # Step 7: Natural guidance.
+    natural_guidance = build_natural_guidance(analysis)
 
-    # Step 10: Crop-specific pesticide lookup.
-    pesticide_recommendations = (
-        build_pesticide_recommendations(
+    # Step 8: Crop-specific pesticide lookup (strictly disabled if not in catalogue).
+    if crop_info.get("crop_found_in_catalogue"):
+        pesticide_recommendations = build_pesticide_recommendations(
             crop_name,
             analysis,
             treatment_decision
         )
-    )
+    else:
+        pesticide_recommendations = {
+            "status": "not_available",
+            "message": (
+                "No verified chemical recommendation is available for this crop entry. "
+                "Consult a local agricultural officer or KVK before applying any pesticide."
+            ),
+            "products": [],
+        }
 
-    # Step 11: Build complete result.
+    # Step 9: Build complete result.
     result = {
         "success": True,
         "status": "analysis_completed",
         "agent": "AgriWise Crop Disease Agent",
+        "model_used": model_used,
         "timestamp": datetime.now().isoformat(
             timespec="seconds"
         ),
         "crop_information": crop_info,
         "images_analysed": len(paths),
+        "farmer_symptoms": symptoms,
         "disease_analysis": analysis,
         "treatment_decision": treatment_decision,
         "natural_guidance": natural_guidance,
@@ -1192,7 +1264,7 @@ def run_crop_disease_agent(
         "symptom_database_result": symptom_database_result,
     }
 
-    # Step 12: Farmer-friendly report.
+    # Step 10: Farmer-friendly report.
     result["farmer_report"] = (
         build_farmer_friendly_response(result)
     )

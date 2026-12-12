@@ -79,8 +79,97 @@ def get_cost_range(profile):
     return None, None
 
 
+def get_duration_range(profile):
+    """Return (min_days, max_days) from scalar or [min, max] duration_days."""
+    raw = profile.get("duration_days")
+    if isinstance(raw, (list, tuple)) and raw:
+        nums = [get_number(x) for x in raw if get_number(x) is not None]
+        if nums:
+            return min(nums), max(nums)
+    val = get_number(raw)
+    if val is not None:
+        return val, val
+    return None, None
+
+
 def get_duration(profile):
-    return get_number(profile.get("duration_days"))
+    """Return representative duration in days (midpoint for range lists)."""
+    low, high = get_duration_range(profile)
+    if low is None or high is None:
+        return None
+    return round((low + high) / 2)
+
+
+def extract_water_level(raw_water):
+    """Extract canonical water level from descriptive profile or farmer strings."""
+    w = normalize(raw_water)
+    if not w or w == "unknown":
+        return None
+    for level in (
+        "very high",
+        "medium to high",
+        "low to medium",
+        "very low",
+        "high",
+        "medium",
+        "low",
+    ):
+        if w.startswith(level) or level in w:
+            return level
+    if "rainfed" in w or "limited" in w:
+        return "low"
+    if "moderate" in w:
+        return "medium"
+    if "assured" in w or "good" in w or "canal" in w or "borewell" in w:
+        return "high"
+    return None
+
+
+def soil_matches(farmer_soil, crop_soils):
+    """Match soil descriptions by tokens/substrings (e.g. 'Red Sandy Loam' vs 'Red loamy soil')."""
+    if not farmer_soil or not crop_soils:
+        return False
+    f_norm = normalize(farmer_soil)
+    stop = {"soil", "soils", "land", "type", "well", "drained", "well-drained", "deep", "shallow"}
+    f_tokens = {t for t in f_norm.replace(",", " ").replace("/", " ").split() if t not in stop}
+    for s in crop_soils:
+        s_norm = normalize(s)
+        if f_norm == s_norm or f_norm in s_norm or s_norm in f_norm:
+            return True
+        s_tokens = {t for t in s_norm.replace(",", " ").replace("/", " ").split() if t not in stop}
+        if f_tokens and s_tokens and len(f_tokens & s_tokens) >= 1:
+            # Avoid matching generic "loam" alone if color/type explicitly conflicts (red vs black)
+            if ("red" in f_tokens and "black" in s_tokens) or ("black" in f_tokens and "red" in s_tokens):
+                continue
+            return True
+    return False
+
+
+def district_matches(farmer_district, suitable_districts):
+    if not farmer_district or not suitable_districts:
+        return False
+    d_norm = normalize(farmer_district)
+    aliases = {
+        "bengaluru urban": "bengaluru",
+        "bengaluru rural": "bengaluru",
+        "mysore": "mysuru",
+        "bangalore": "bengaluru",
+        "bellary": "ballari",
+        "gulbarga": "kalaburagi",
+        "bijapur": "vijayapura",
+        "belgaum": "belagavi",
+        "shimoga": "shivamogga",
+        "tumkur": "tumakuru",
+        "chikmagalur": "chikkamagaluru",
+        "mangalore": "dakshina kannada",
+    }
+    d_canon = aliases.get(d_norm, d_norm)
+    for sd in suitable_districts:
+        sd_norm = normalize(sd)
+        sd_canon = aliases.get(sd_norm, sd_norm)
+        if d_norm == sd_norm or d_canon == sd_canon or d_canon in sd_norm or sd_norm in d_canon:
+            return True
+    return False
 
 
 def get_range_match(value, value_range):
@@ -228,11 +317,11 @@ def calculate_crop_suitability(profile, farmer_input):
 
     if farmer_soil and crop_soils:
 
-        if any(farmer_soil == normalize(s) for s in crop_soils):
+        if soil_matches(farmer_soil, crop_soils):
             score += 15
-            reasons.append("Soil type matches.")
+            reasons.append("Soil type matches listed preferences.")
         else:
-            warnings.append("Soil type does not exactly match listed preferences.")
+            warnings.append("Soil type does not closely match listed preferences.")
 
     # Soil pH: 15 points
     soil_ph = get_number(farmer_input.get("soil_ph"))
@@ -254,7 +343,7 @@ def calculate_crop_suitability(profile, farmer_input):
 
     if district and suitable_districts:
 
-        if any(district == normalize(d) for d in suitable_districts):
+        if district_matches(district, suitable_districts):
             score += 15
             reasons.append("District is listed in the crop profile.")
         else:
@@ -266,7 +355,7 @@ def calculate_crop_suitability(profile, farmer_input):
 
     if zone and crop_zones:
 
-        if any(zone == normalize(z) for z in crop_zones):
+        if any(zone == normalize(z) or zone in normalize(z) or normalize(z) in zone for z in crop_zones):
             score += 15
             reasons.append("Agro-climatic zone matches.")
         else:
@@ -301,16 +390,23 @@ def calculate_crop_suitability(profile, farmer_input):
         warnings.append("Temperature is outside the listed range.")
 
     # Water availability: 10 points
-    farmer_water = normalize(farmer_input.get("water_availability"))
-    crop_water = normalize(profile.get("water_requirement"))
+    farmer_water = extract_water_level(farmer_input.get("water_availability"))
+    crop_water = extract_water_level(profile.get("water_requirement"))
 
     water_compatibility = {
-        "low": ["low", "low to medium"],
-        "medium": ["low", "low to medium", "medium"],
+        "very low": ["very low", "low"],
+        "low": ["very low", "low", "low to medium"],
+        "low to medium": ["very low", "low", "low to medium", "medium"],
+        "medium": ["very low", "low", "low to medium", "medium"],
+        "medium to high": ["very low", "low", "low to medium", "medium", "medium to high", "high"],
         "high": [
-            "low", "low to medium", "medium",
-            "medium to high", "high"
-        ]
+            "very low", "low", "low to medium", "medium",
+            "medium to high", "high", "very high"
+        ],
+        "very high": [
+            "very low", "low", "low to medium", "medium",
+            "medium to high", "high", "very high"
+        ],
     }
 
     if farmer_water and crop_water:
@@ -393,6 +489,8 @@ def rank_crop_candidates(farmer_input):
             },
 
             "duration_days": get_duration(profile),
+            "duration_range": list(get_duration_range(profile)) if get_duration(profile) is not None else None,
+            "water_requirement": profile.get("water_requirement", "unknown"),
             "risk_level": profile.get("risk_level", "Unknown"),
             "profile": profile
         })
